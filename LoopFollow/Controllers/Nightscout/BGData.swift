@@ -61,7 +61,7 @@ extension MainViewController {
     // NS BG Data Web call
     func webLoadNSBGData(dexData: [ShareGlucoseData] = []) {
         // This kicks it out in the instance where dexcom fails but they aren't using NS &&
-        if !IsNightscoutEnabled() {
+        if !IsNightscoutEnabled(), !HubBundle.shared.hasCurrent(.entries) {
             BannerManager.shared.clear(.nightscout)
             Storage.shared.lastBGChecked.value = Date()
             return
@@ -75,7 +75,7 @@ extension MainViewController {
         // Exclude 'cal' entries
         parameters["find[type][$ne]"] = "cal"
 
-        NightscoutUtils.executeRequest(eventType: .sgv, parameters: parameters) { (result: Result<[ShareGlucoseData], Error>) in
+        NightscoutUtils.executeRequest(eventType: .sgv, parameters: parameters, hubPart: .entries) { (result: Result<[ShareGlucoseData], Error>, fromHub: Bool) in
             switch result {
             case let .success(entriesResponse):
                 BannerManager.shared.clear(.nightscout)
@@ -91,7 +91,7 @@ extension MainViewController {
                     var nsData2 = self.deduplicateBGReadings(nsData)
 
                     // merge NS and Dex data if needed; use recent Dex data and older NS data
-                    var sourceName = "Nightscout"
+                    var sourceName = fromHub ? Self.hubSourceName(nsData2.first?.source) : "Nightscout"
                     if !dexData.isEmpty {
                         let oldestDexDate = dexData[dexData.count - 1].date
                         var itemsToRemove = 0
@@ -122,6 +122,16 @@ extension MainViewController {
                 }
                 return
             }
+        }
+    }
+
+    /// The label for BG from the LF Hub bundle: where the hub fetched the newest
+    /// reading, or "LF Hub" for a hub that does not say.
+    static func hubSourceName(_ source: String?) -> String {
+        switch source {
+        case "dexcom": return "Dexcom"
+        case "nightscout": return "Nightscout"
+        default: return "LF Hub"
         }
     }
 
@@ -279,6 +289,7 @@ extension MainViewController {
 
             self.updateBGGraph()
             self.updateStats()
+            self.updateCGMSensorState()
 
             let latestEntryIndex = entries.count - 1
             let latestBG = entries[latestEntryIndex].sgv
@@ -328,7 +339,7 @@ extension MainViewController {
             #endif
 
             // Update contact
-            if Storage.shared.contactEnabled.value {
+            if Storage.shared.contactEnabled.value, !HubClient.shared.isHubMode {
                 self.contactImageUpdater
                     .updateContactImage(
                         bgValue: Observable.shared.bgText.value,

@@ -186,10 +186,10 @@ class APNSClient {
         }
     }
 
-    // alert with empty title/body + interruption-level: passive is what
-    // keeps both phone and watch silent during adoption — iOS drops the
-    // start payload entirely if alert is missing, so the keys must be
-    // present even though the strings are empty.
+    // iOS drops a start payload without an alert, so the alert is present
+    // with empty strings. iOS plays the alert's sound even at
+    // interruption-level passive; blank.wav is the silent sound in the
+    // app bundle.
     private func buildStartPayload(
         attributesTitle: String,
         state: GlucoseLiveActivityAttributes.ContentState,
@@ -208,6 +208,7 @@ class APNSClient {
                 "alert": [
                     "title": "",
                     "body": "",
+                    "sound": "blank.wav",
                 ],
                 "interruption-level": "passive",
             ],
@@ -241,6 +242,7 @@ class APNSClient {
         ]
 
         snapshotDict["isNotLooping"] = snapshot.isNotLooping
+        if let cgmSensorState = snapshot.cgmSensorState { snapshotDict["cgmSensorState"] = cgmSensorState }
         snapshotDict["showRenewalOverlay"] = snapshot.showRenewalOverlay
         if let iob = snapshot.iob { snapshotDict["iob"] = iob }
         if let cob = snapshot.cob { snapshotDict["cob"] = cob }

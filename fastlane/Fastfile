@@ -42,7 +42,81 @@ end
 
 APP_SUFFIX = loopfollow_app_suffix
 APP_IDENTIFIER = "com.#{TEAMID}.LoopFollow#{APP_SUFFIX}"
+APP_NAME = "LoopFollow#{APP_SUFFIX.delete('.')}"
 LA_IDENTIFIER = "#{APP_IDENTIFIER}.LoopFollowLAExtension"
+NOTIFICATION_SERVICE_IDENTIFIER = "#{APP_IDENTIFIER}.LoopFollowNotificationService"
+WATCH_IDENTIFIER = "#{APP_IDENTIFIER}.watchkitapp"
+WATCH_WIDGETS_IDENTIFIER = "#{WATCH_IDENTIFIER}.widgets"
+WATCH_SETUP_DOCS = "https://loopfollowdocs.org/build/lf-browser-build/#update-for-the-apple-watch-app"
+NOTIFICATION_SERVICE_SETUP_DOCS = "https://loopfollowdocs.org/build/lf-browser-build/#update-for-lf-hub"
+
+# The notification service extension, which rings LF Hub alarms, needs its own
+# identifier with the LoopFollow App Group, which existing browser builders add once
+# by hand, and a profile from the Create Certificates action.
+def notification_service_setup_error!
+  UI.user_error!(
+    "The #{APP_NAME} Notification Service identifier is not set up yet. Run the Add Identifiers action, " \
+    "add the #{APP_NAME} App Group to the #{APP_NAME} Notification Service identifier, " \
+    "run the Create Certificates action, then build again. Instructions: #{NOTIFICATION_SERVICE_SETUP_DOCS}"
+  )
+end
+
+# The watch app needs two identifiers with the LoopFollow App Group, which
+# existing browser builders have to add once by hand.
+def watch_setup_error!
+  UI.user_error!(
+    "The Apple Watch app identifiers are not set up yet. Run the Add Identifiers action, " \
+    "add the #{APP_NAME} App Group to the #{APP_NAME} Watch App and #{APP_NAME} Watch Complications identifiers, " \
+    "then build again. Instructions: #{WATCH_SETUP_DOCS}"
+  )
+end
+
+# Stops before match, whose read-only failure does not name the missing profile.
+def ensure_notification_service_identifier_exists
+  notification_service_setup_error! unless Spaceship::ConnectAPI::BundleId.find(NOTIFICATION_SERVICE_IDENTIFIER)
+end
+
+def ensure_watch_identifiers_exist
+  missing = [WATCH_IDENTIFIER, WATCH_WIDGETS_IDENTIFIER].reject { |id| Spaceship::ConnectAPI::BundleId.find(id) }
+  watch_setup_error! unless missing.empty?
+end
+
+# Turns a signing failure that names the notification service extension, or a watch
+# identifier without the App Group, into the steps that fix it.
+def explain_signing_failure(error, log_dir = nil)
+  text = error.message.to_s
+  if log_dir
+    roots = [log_dir, File.join("..", log_dir), File.join(GITHUB_WORKSPACE.to_s, log_dir)].uniq
+    roots.flat_map { |root| Dir.glob(File.join(root, "**", "*.log")) }.uniq.each do |log|
+      text += File.read(log) rescue nil
+    end
+  end
+  app_group_error = /App Groups capability|com\.apple\.security\.application-groups/i
+
+  # Every build log names all targets, so a build failure counts only through its App
+  # Group error lines, which name the target; a match failure names only the
+  # identifiers it could not sign.
+  scope = log_dir ? text.lines.grep(app_group_error).join : text
+  notification_service_setup_error! if [NOTIFICATION_SERVICE_IDENTIFIER, "LoopFollowNotificationService"].any? { |id| scope.include?(id) }
+
+  mentions_watch = [WATCH_IDENTIFIER, WATCH_WIDGETS_IDENTIFIER, "LoopFollowWatch"].any? { |id| scope.include?(id) }
+  watch_setup_error! if mentions_watch && scope.match?(app_group_error)
+end
+
+APPLE_ACCOUNT_ERROR_HINTS = {
+  /required agreement|license agreement/i =>
+    "❗️ Apple requires an agreement to be accepted. The Account Holder must sign in at https://developer.apple.com/account " \
+    "and accept the latest agreement (also check Business in App Store Connect), then wait a few minutes and run the action again."
+}.freeze
+
+# Annotates known Apple account problems on the GitHub Actions run summary, whichever lane hits them.
+error do |_lane, exception|
+  next unless ENV["GITHUB_ACTIONS"]
+
+  APPLE_ACCOUNT_ERROR_HINTS.each do |pattern, hint|
+    $stdout.puts("::error::#{hint}") if exception.message.to_s.match?(pattern)
+  end
+end
 
 platform :ios do
   desc "Build Loop Follow"
@@ -65,21 +139,51 @@ platform :ios do
       api_key: api_key,
     )
 
-    current_build_number = previous_build_number + 1
+    # Two build systems can upload this app: this GitHub build and Xcode Cloud. The newest upload is then not always
+    # the highest number (an Xcode Cloud build can start first and upload last), and the number above is the newest
+    # upload's. TestFlight refuses a number that isn't above the highest for the app version, so take the highest of
+    # all uploads, failed ones too (their numbers are used up), and the next whole number after it.
+    highest = previous_build_number.to_s.split(".").first.to_i
+    begin
+      app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+      uploads = Spaceship::ConnectAPI.get_build_uploads(
+        app_id: app.id,
+        filter: { state: "PROCESSING,FAILED,COMPLETE" },
+        limit: 200
+      ).all_pages.flat_map(&:to_models)
+      numbers = uploads.map { |u| u.cf_build_version.to_s.split(".").first.to_i }
+      highest = [highest, *numbers].max
+      UI.message("Build number: newest upload #{previous_build_number}, highest of #{uploads.count} uploads #{highest}")
+    rescue => e
+      UI.important("Build number: couldn't list all uploads (#{e.message}); counting on from the newest, #{previous_build_number}")
+    end
+    current_build_number = highest + 1
+    UI.message("Build number for this build: #{current_build_number}")
 
     increment_build_number(
       xcodeproj: "#{GITHUB_WORKSPACE}/LoopFollow.xcodeproj",
       build_number: current_build_number
     )      
     
-    match(
-      type: "appstore",
-      git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
-      app_identifier: [
-        APP_IDENTIFIER,
-        LA_IDENTIFIER
-      ]
-    )
+    ensure_notification_service_identifier_exists
+    ensure_watch_identifiers_exist
+
+    begin
+      match(
+        type: "appstore",
+        git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
+        app_identifier: [
+          APP_IDENTIFIER,
+          LA_IDENTIFIER,
+          NOTIFICATION_SERVICE_IDENTIFIER,
+          WATCH_IDENTIFIER,
+          WATCH_WIDGETS_IDENTIFIER
+        ]
+      )
+    rescue => e
+      explain_signing_failure(e)
+      raise
+    end
 
     mapping = Actions.lane_context[
       SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING
@@ -99,20 +203,49 @@ platform :ios do
       targets: ["LoopFollowLAExtensionExtension"]
     )
 
-    gym(
-      export_method: "app-store",
-      scheme: "LoopFollow",
-      output_name: "LoopFollow.ipa",
-      configuration: "Release",
-      destination: 'generic/platform=iOS',
-      buildlog_path: 'buildlog',
-      export_options: {
-        provisioningProfiles: {
-          APP_IDENTIFIER => mapping[APP_IDENTIFIER],
-          LA_IDENTIFIER => mapping[LA_IDENTIFIER]
-        }
-      }
+    update_code_signing_settings(
+      path: "#{GITHUB_WORKSPACE}/LoopFollow.xcodeproj",
+      profile_name: mapping[NOTIFICATION_SERVICE_IDENTIFIER],
+      code_sign_identity: "iPhone Distribution",
+      targets: ["LoopFollowNotificationService"]
     )
+
+    update_code_signing_settings(
+      path: "#{GITHUB_WORKSPACE}/LoopFollow.xcodeproj",
+      profile_name: mapping[WATCH_IDENTIFIER],
+      code_sign_identity: "iPhone Distribution",
+      targets: ["LoopFollowWatch"]
+    )
+
+    update_code_signing_settings(
+      path: "#{GITHUB_WORKSPACE}/LoopFollow.xcodeproj",
+      profile_name: mapping[WATCH_WIDGETS_IDENTIFIER],
+      code_sign_identity: "iPhone Distribution",
+      targets: ["LoopFollowWatchWidgets"]
+    )
+
+    begin
+      gym(
+        export_method: "app-store",
+        scheme: "LoopFollow",
+        output_name: "LoopFollow.ipa",
+        configuration: "Release",
+        destination: 'generic/platform=iOS',
+        buildlog_path: 'buildlog',
+        export_options: {
+          provisioningProfiles: {
+            APP_IDENTIFIER => mapping[APP_IDENTIFIER],
+            LA_IDENTIFIER => mapping[LA_IDENTIFIER],
+            NOTIFICATION_SERVICE_IDENTIFIER => mapping[NOTIFICATION_SERVICE_IDENTIFIER],
+            WATCH_IDENTIFIER => mapping[WATCH_IDENTIFIER],
+            WATCH_WIDGETS_IDENTIFIER => mapping[WATCH_WIDGETS_IDENTIFIER]
+          }
+        }
+      )
+    rescue => e
+      explain_signing_failure(e, "buildlog")
+      raise
+    end
 
     copy_artifacts(
       target_path: "artifacts",
@@ -147,24 +280,51 @@ platform :ios do
       key_content: "#{FASTLANE_KEY}"
     )
 
-    def configure_bundle_id(name, identifier, capabilities)
+    # Identifiers are named "<APP_NAME> <role>". An identifier that still carries the
+    # unprefixed "LoopFollow <role>" default gets the app's own name; any other name is kept.
+    def configure_bundle_id(role, identifier, capabilities)
+      name = [APP_NAME, role].compact.join(" ")
+      default_name = ["LoopFollow", role].compact.join(" ")
       bundle_id = Spaceship::ConnectAPI::BundleId.find(identifier) || Spaceship::ConnectAPI::BundleId.create(
         name:       name,
         identifier: identifier,
         platform:   "IOS"
       )
+      if bundle_id.name == default_name && name != default_name
+        begin
+          Spaceship::ConnectAPI.client.provisioning_request_client.patch(
+            "v1/bundleIds/#{bundle_id.id}",
+            { data: { type: "bundleIds", id: bundle_id.id, attributes: { name: name } } }
+          )
+          UI.message("Renamed identifier #{identifier} from \"#{default_name}\" to \"#{name}\"")
+        rescue => e
+          UI.important("Could not rename identifier #{identifier} to \"#{name}\": #{e.message}")
+        end
+      end
       existing = bundle_id.get_capabilities.map(&:capability_type)
       capabilities.reject { |c| existing.include?(c) }.each do |cap|
         bundle_id.create_capability(cap)
       end
     end
 
-    configure_bundle_id("LoopFollow", APP_IDENTIFIER, [
+    configure_bundle_id(nil, APP_IDENTIFIER, [
       Spaceship::ConnectAPI::BundleIdCapability::Type::APP_GROUPS,
       Spaceship::ConnectAPI::BundleIdCapability::Type::PUSH_NOTIFICATIONS
     ])
 
-    configure_bundle_id("LoopFollow Live Activity Extension", LA_IDENTIFIER, [
+    configure_bundle_id("Live Activity Extension", LA_IDENTIFIER, [
+      Spaceship::ConnectAPI::BundleIdCapability::Type::APP_GROUPS
+    ])
+
+    configure_bundle_id("Notification Service", NOTIFICATION_SERVICE_IDENTIFIER, [
+      Spaceship::ConnectAPI::BundleIdCapability::Type::APP_GROUPS
+    ])
+
+    configure_bundle_id("Watch App", WATCH_IDENTIFIER, [
+      Spaceship::ConnectAPI::BundleIdCapability::Type::APP_GROUPS
+    ])
+
+    configure_bundle_id("Watch Complications", WATCH_WIDGETS_IDENTIFIER, [
       Spaceship::ConnectAPI::BundleIdCapability::Type::APP_GROUPS
     ])
 
@@ -180,7 +340,10 @@ platform :ios do
       issuer_id: "#{FASTLANE_ISSUER_ID}",
       key_content: "#{FASTLANE_KEY}"
     )
-    
+
+    ensure_notification_service_identifier_exists
+    ensure_watch_identifiers_exist
+
     match(
       type: "appstore",
       force: false,
@@ -188,7 +351,10 @@ platform :ios do
       git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
       app_identifier: [
         APP_IDENTIFIER,
-        LA_IDENTIFIER
+        LA_IDENTIFIER,
+        NOTIFICATION_SERVICE_IDENTIFIER,
+        WATCH_IDENTIFIER,
+        WATCH_WIDGETS_IDENTIFIER
       ]
     )
   end
